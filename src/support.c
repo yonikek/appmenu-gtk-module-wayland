@@ -32,7 +32,6 @@
 #include "support.h"
 #include "platform.h"
 
-#if (GTK_MAJOR_VERSION < 3) || defined(GDK_WINDOWING_WAYLAND) || defined(GDK_WINDOWING_X11)
 /* The viewer is watched independently and is not counted as a registrar. */
 static const char *const WATCHED_NAMES[] = {
 	"com.canonical.AppMenu.Registrar",
@@ -44,10 +43,10 @@ static const char *const WATCHED_NAMES[] = {
 enum { REGISTRAR_COUNT = 4, KDE_VIEWER_INDEX = REGISTRAR_COUNT };
 static uint watcher_ids[G_N_ELEMENTS(WATCHED_NAMES)] = { 0 };
 static bool bus_name_present[G_N_ELEMENTS(WATCHED_NAMES)] = { false };
+static GDBusConnection *session_bus;
 static bool watcher_request_pending;
 static guint watcher_retry_id;
 static guint watcher_retry_delay;
-#endif
 
 /* Keep source-tree use possible when the optional schema is not installed. */
 static void settings_changed(GSettings *settings, const char *key, gpointer unused)
@@ -90,7 +89,6 @@ G_GNUC_INTERNAL bool gtk_module_should_run()
 	bool is_program_supported  = false;
 	bool should_run            = false;
 	static bool run_once       = true;
-#if GTK_MAJOR_VERSION >= 3
 	GdkDisplay *display = gdk_display_get_default();
 	if (display != NULL && GDK_IS_X11_DISPLAY(display))
 		is_platform_supported = true;
@@ -100,11 +98,6 @@ G_GNUC_INTERNAL bool gtk_module_should_run()
 		is_platform_supported = settings == NULL ||
 		    g_settings_get_boolean(settings, RUN_ON_WAYLAND);
 	}
-	else
-		is_platform_supported = false;
-#else
-	is_platform_supported = true;
-#endif
 	is_program_supported =
 	    (proxy == NULL || is_true(proxy)) && !is_blacklisted(g_get_prgname());
 	should_run = is_program_supported && is_platform_supported && run_once;
@@ -116,20 +109,14 @@ G_GNUC_INTERNAL bool gtk_module_should_run()
  * Keep this separate from registrar availability and menubar visibility. */
 G_GNUC_INTERNAL bool appmenu_mnemonic_receiver_present(void)
 {
-#if (GTK_MAJOR_VERSION < 3) || defined(GDK_WINDOWING_WAYLAND) || defined(GDK_WINDOWING_X11)
 	return bus_name_present[KDE_VIEWER_INDEX];
-#else
-	return false;
-#endif
 }
 
 G_GNUC_INTERNAL bool appmenu_registrar_present(void)
 {
-#if (GTK_MAJOR_VERSION < 3) || defined(GDK_WINDOWING_WAYLAND) || defined(GDK_WINDOWING_X11)
 	for (int i = 0; i < REGISTRAR_COUNT; i++)
 		if (bus_name_present[i])
 			return true;
-#endif
 	return false;
 }
 
@@ -138,36 +125,21 @@ G_GNUC_INTERNAL bool gtk_widget_shell_shows_menubar(GtkWidget *widget)
 	GSettings *module_settings = appmenu_settings();
 	if (module_settings != NULL && g_settings_get_boolean(module_settings, INNER_MENU_KEY))
 		return false;
-#if (GTK_MAJOR_VERSION < 3) || defined(GDK_WINDOWING_WAYLAND) || defined(GDK_WINDOWING_X11)
+	/* Keep the local bar during bus retries, but avoid flashing it on startup. */
+	if (watcher_retry_delay != 0)
+		return false;
 	if (appmenu_registrar_present())
 		return true;
 #ifdef GDK_WINDOWING_WAYLAND
 	if (org_kde_kwin_appmenu_manager != NULL)
 		return true;
 #endif
-#endif
-	GtkSettings *settings;
-	GParamSpec *pspec;
-	gboolean shell_shows_menubar;
-
-	g_return_val_if_fail(GTK_IS_WIDGET(widget), false);
-
-	settings = gtk_widget_get_settings(widget);
-
-	g_return_val_if_fail(GTK_IS_SETTINGS(settings), false);
-
-	pspec =
-	    g_object_class_find_property(G_OBJECT_GET_CLASS(settings), "gtk-shell-shows-menubar");
-
-	if (pspec == NULL)
-		return false;
-
-	g_return_val_if_fail(pspec->value_type == G_TYPE_BOOLEAN, false);
-
-	g_object_get(settings, "gtk-shell-shows-menubar", &shell_shows_menubar, NULL);
-
+	gboolean shell_shows_menubar = FALSE;
+	g_object_get(gtk_widget_get_settings(widget), "gtk-shell-shows-menubar",
+	             &shell_shows_menubar, NULL);
 	return shell_shows_menubar;
 }
+
 static void gtk_settings_handle_gtk_shell_shows_menubar(GObject *object, GParamSpec *pspec,
                                                         gpointer user_data)
 {
@@ -186,10 +158,9 @@ G_GNUC_INTERNAL void gtk_widget_disconnect_settings(GtkWidget *widget)
 {
 	GtkSettings *settings = gtk_widget_get_settings(widget);
 	if (settings != NULL)
-		g_signal_handlers_disconnect_by_data(settings, widget);
+		g_signal_handlers_disconnect_by_func(settings, gtk_settings_handle_gtk_shell_shows_menubar, widget);
 }
 
-#if (GTK_MAJOR_VERSION < 3) || defined(GDK_WINDOWING_WAYLAND) || defined(GDK_WINDOWING_X11)
 static void resize_menu_bar(GtkWidget *widget, gpointer user_data)
 {
 	(void)user_data;
@@ -212,6 +183,23 @@ G_GNUC_INTERNAL void gtk_module_notify_menu_state(void)
 
 static void schedule_watcher_retry(void);
 
+G_GNUC_INTERNAL const gchar *appmenu_bus_name(void)
+{
+	return session_bus != NULL ? g_dbus_connection_get_unique_name(session_bus) : NULL;
+}
+
+static void clear_name_watchers(void);
+
+/* A vanished notification is not repeated for names already absent. */
+static void on_bus_closed(GDBusConnection *connection, gboolean remote_peer_vanished,
+                          GError *error, gpointer unused)
+{
+	if (connection != session_bus)
+		return;
+	clear_name_watchers();
+	schedule_watcher_retry();
+}
+
 static void clear_name_watchers(void)
 {
 	for (guint i = 0; i < G_N_ELEMENTS(WATCHED_NAMES); i++)
@@ -221,7 +209,9 @@ static void clear_name_watchers(void)
 		watcher_ids[i] = 0;
 		bus_name_present[i] = false;
 	}
-	gtk_module_notify_menu_state();
+	g_signal_handlers_disconnect_by_func(session_bus, on_bus_closed, NULL);
+	g_clear_object(&session_bus);
+	appmenu_bus_changed();
 }
 
 static void on_name_appeared(GDBusConnection *connection, const char *name, const char *name_owner,
@@ -237,12 +227,6 @@ static void on_name_appeared(GDBusConnection *connection, const char *name, cons
 
 static void on_name_vanished(GDBusConnection *connection, const char *name, gpointer user_data)
 {
-	if (connection == NULL || g_dbus_connection_is_closed(connection))
-	{
-		clear_name_watchers();
-		schedule_watcher_retry();
-		return;
-	}
 	g_debug("Name %s does not exist on the session bus", name);
 
 	int index = GPOINTER_TO_INT(user_data);
@@ -265,6 +249,8 @@ static void schedule_watcher_retry(void)
 		guint delay = MAX(watcher_retry_delay, 1);
 		watcher_retry_delay = MIN(delay * 2, 30);
 		watcher_retry_id = g_timeout_add_seconds(delay, retry_name_watchers, NULL);
+		if (delay == 1)
+			gtk_module_notify_menu_state();
 	}
 }
 
@@ -273,6 +259,9 @@ static void watcher_bus_ready(GObject *source, GAsyncResult *result, gpointer un
 	GError *error = NULL;
 	GDBusConnection *connection = g_bus_get_finish(result, &error);
 	watcher_request_pending = false;
+	/* Skip cached closed connections, then recheck in case closure raced the hookup. */
+	if (connection != NULL && !g_dbus_connection_is_closed(connection))
+		g_signal_connect(connection, "closed", G_CALLBACK(on_bus_closed), NULL);
 	if (connection == NULL || g_dbus_connection_is_closed(connection))
 	{
 		g_debug("Unable to connect appmenu name watchers: %s",
@@ -281,25 +270,27 @@ static void watcher_bus_ready(GObject *source, GAsyncResult *result, gpointer un
 	}
 	else
 	{
+		gboolean recovering = watcher_retry_delay != 0;
 		watcher_retry_delay = 0;
 		for (guint i = 0; i < G_N_ELEMENTS(WATCHED_NAMES); i++)
 			watcher_ids[i] = g_bus_watch_name_on_connection(connection, WATCHED_NAMES[i],
 			    G_BUS_NAME_WATCHER_FLAGS_NONE, on_name_appeared, on_name_vanished,
 			    GUINT_TO_POINTER(i), NULL);
+		session_bus = g_steal_pointer(&connection);
+		appmenu_bus_changed();
+		if (recovering)
+			gtk_module_notify_menu_state();
 	}
 	g_clear_object(&connection);
 	g_clear_error(&error);
 }
-#endif
 
 G_GNUC_INTERNAL void watch_registrar_dbus(void)
 {
-#if (GTK_MAJOR_VERSION < 3) || defined(GDK_WINDOWING_WAYLAND) || defined(GDK_WINDOWING_X11)
 	/* Register only after acquiring a connection: a failed g_bus_watch_name()
 	 * lookup can otherwise leave nonzero IDs that never start watching. */
-	if (watcher_ids[0] != 0 || watcher_request_pending || watcher_retry_id != 0)
+	if (session_bus != NULL || watcher_request_pending || watcher_retry_id != 0)
 		return;
 	watcher_request_pending = true;
 	g_bus_get(G_BUS_TYPE_SESSION, NULL, watcher_bus_ready, NULL);
-#endif
 }

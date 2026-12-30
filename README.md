@@ -1,189 +1,174 @@
-PoC: GTK global menu on Plasma Wayland
+# GTK 3/4 modules for Global Menu on Plasma Wayland
 
-### dependencies
+These modules export GTK3 and GTK4 application menus over D-Bus using the
+`com.canonical.dbusmenu` interface. On native Wayland, they use the
+[KDE AppMenu protocol](https://wayland.app/protocols/kde-appmenu) to
+associate each menu with its window.
 
-- libdbusmenu-gtk3
+This enables the user to use the menu bar of the active GTK application in Plasma’s **Global Menu**
+widget or in a window decoration that supports global menus (e.g. [Material Decoration with LIM](https://github.com/guiodic/material-decoration)).
 
-### build instruction
+| Application | Supported in a Plasma Wayland session |
+| :--- | :--- |
+| GTK3 | Applications with a menu bar, including those running through XWayland |
+| GTK4 | Native Wayland applications with a `GtkPopoverMenuBar`, one menu bar per window |
 
-```console
-mkdir build
-cmake -B build .
-cmake --build build
-```
+If a GTK4 application only has a hamburger menu, it will keep that menu in
+the window. The module does not turn it into a menu bar.
 
-### run the tester
+## Getting started
 
-```console
-GTK_MODULES=$PWD/build/libappmenu-gtk-module-wayland.so your_gtk_app
-```
+1. Install the module for your application’s GTK version from your distribution,
+   if available, or [build it from source](#building-from-source).
+   On Arch Linux and derivatives, install [appmenu-gtk-module-wayland](https://aur.archlinux.org/packages/appmenu-gtk-module-wayland) from the AUR. 
+2. Add **Global Menu** to a Plasma panel or use a [compatible window decoration](https://github.com/guiodic/material-decoration).
+3. For GTK3, sign out and back in so the session picks up the module.
+   For GTK4, quit and reopen the application.
+4. Focus a window with a menu bar. Its menus should appear in the panel
+   or decoration and follow the active window.
 
-### install it
+A session script in `/etc/profile.d` enables the GTK3 module. GTK4 loads its
+module automatically from the standard `immodules` directory without
+changing your input method.
 
-```console
+## Building from source
+
+Use CMake 3.28 or later, a C compiler, pkg-config and the development
+packages for the modules you want to build.
+
+| Module | Required pkg-config packages | Default |
+| :--- | :--- | :--- |
+| Both | `dbusmenu-glib-0.4`, `wayland-client` |  |
+| GTK3 | `gtk+-3.0`, `dbusmenu-gtk3-0.4`, `x11` | Enabled |
+| GTK4 | `gtk4-wayland` | Enabled |
+
+Both modules require `glib-compile-schemas` on the build machine.
+
+```sh
 cmake -S . -B build
 cmake --build build
 sudo cmake --install build
 ```
 
-CMake installs the module in `${CMAKE_INSTALL_LIBDIR}/gtk-3.0/modules`, the
-session script in `/etc/profile.d` (independent of the prefix), and the GSettings
-schema in `${CMAKE_INSTALL_DATADIR}/glib-2.0/schemas`. The default prefix is
-`/usr`; set `-DCMAKE_INSTALL_PREFIX=/your/prefix` to choose another prefix. Override
-`GTK_MODULE_INSTALL_DIR` or `PROFILE_INSTALL_DIR` if your distribution needs
-other locations. When reusing an existing build directory configured for
-`/usr/local`, run
-`cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DPROFILE_INSTALL_DIR=/etc/profile.d`
-to replace cached destinations.
-Alternatively, configure a fresh build directory to use the new defaults.
-Log out and back in after installing the session script.
+The default prefix is `/usr`.
 
-The session script activates the module only when `XDG_SESSION_TYPE=wayland`.
-If that variable is unset or empty, a nonempty `WAYLAND_DISPLAY` is used as a
-fallback. An explicit X11 session is never treated as Wayland. Repeated sourcing
-does not add duplicate entries to `GTK_MODULES`.
+## If the menu is missing
 
-When both systemd development metadata and `dbus-update-activation-environment`
-are available, CMake and Meson also install
-`appmenu-gtk-module-wayland.service` as an optional user service. It uses the same
-session detection and can be enabled with
-`systemctl --user enable appmenu-gtk-module-wayland.service` for subsequent
-graphical sessions. The user manager must receive `XDG_SESSION_TYPE` and, when
-needed, `WAYLAND_DISPLAY` from the desktop session. A manually started service
-uses the user manager's environment, not the invoking terminal's environment.
-The service preserves other GTK modules, including the X11 counterpart; stopping
-it removes only `appmenu-gtk-module-wayland`. The module's settings remain
-separate, but enabling both appmenu modules in the same application should be
-avoided.
+Check that you are in a Plasma Wayland session and that the application
+normally has a menu bar. If the menu disappears from the window but never
+appears in Plasma, you can keep the local menu while troubleshooting.
 
-Direct installation with CMake or Meson compiles the installed schemas. For packaging, use
-`DESTDIR=/path/to/staging cmake --install build`; the package must run
-`glib-compile-schemas` on the destination schema directory through its usual
-package trigger. Cross builds need a host `glib-compile-schemas` executable.
+### GTK4
 
-With Meson, the GTK module is also named `libappmenu-gtk-module-wayland.so`.
-The parser library, pkg-config file and public include directory use the
-`appmenu-gtk3-parser-wayland` / `appmenu-gtk-parser-wayland` names, so they do not
-replace the X11 package's files. Meson installs the GTK module in the installed
-GTK library directory's `gtk-3.0/modules` subdirectory, independently of
-`--prefix` and `--libdir`, so GTK can discover it by name. Override this with
-`-Dgtk_module_install_dir=/your/gtk-3.0/modules` if needed; GTK must be configured
-to search a custom module location. Other library files respect `--prefix` and
-`--libdir`. Override `-Dprofile_install_dir=/your/profile.d` for the session
-script if needed.
+By default, the GTK4 module hides the local menu bar when the global menu
+is available and the module can export all commands.
 
-For Meson cross builds, the default GTK module and systemd user-unit directories
-have the cross file's `sys_root` prefix removed when it matches a complete path
-component. These are target paths; `DESTDIR` supplies the staging root. An explicit
-`gtk_module_install_dir` is used unchanged.
+Quit the application completely, then start a new process with one of
+these settings. Replace `executable` with your application’s command.
 
-Set `-Ddbus_update_activation_environment=/usr/bin/dbus-update-activation-environment`
-to the absolute path on the target to enable the optional user service in a
-Meson cross build. The helper need not exist on the build machine and is never
-executed during configuration. Without this option cross builds skip the
-service, while native builds keep autodetecting the helper. Native builds may
-also use the option to specify a target path explicitly. The target package
-must supply the executable at that path. With CMake, the existing cache variable
-`-DDBUS_UPDATE_ACTIVATION_ENVIRONMENT=/usr/bin/dbus-update-activation-environment`
-can likewise supply the target path.
+| Command | Effect |
+| :--- | :--- |
+| `APPMENU4_HIDE=0 executable` | Keep the local menu bar and export the menu to Plasma |
+| `APPMENU4_HIDE=1 executable` | Allow automatic hiding even if the local bar is enabled in GSettings |
+| `APPMENU4_DISABLE=1 executable` | Disable menu export for this process |
 
-On upgrade, package managers should remove the former Wayland package's old
-service and schema files. Do not delete files belonging to an installed X11
-package. An enabled old `appmenu-gtk-module.service` must be handled according
-to which package owns it.
+GTK4 may keep the local bar visible if some commands cannot be exported.
+A visible local bar alone does not mean export failed.
 
-### GSettings
+#### Persistent GTK4 settings
 
-The Wayland module uses schema ID `org.appmenu.gtk-module.wayland` and
-settings path `/org/appmenu/gtk-module/wayland/`, separate from the X11
-module. Settings previously stored under `/org/appmenu/gtk-module/` are
-not migrated automatically.
+To keep the local menu visible in running GTK4 applications while still
+exporting it, use the following command. An explicit `APPMENU4_HIDE`
+setting takes precedence for that process.
 
 ```sh
-gsettings list-recursively org.appmenu.gtk-module.wayland
+gsettings set org.appmenu.gtk4-module.wayland always-show-inner-menu true
+```
+
+To restore the default, replace `set` with `reset` and omit `true`.
+
+### GTK3
+
+Keep the local menu visible in GTK3 applications while exporting it to Plasma.
+
+```sh
 gsettings set org.appmenu.gtk-module.wayland always-show-inner-menu true
 ```
 
-- `blacklist`: additional program names to disable, alongside the built-in list.
-- `whitelist`: program names that override both blacklists. Names match
-  `g_get_prgname()` exactly; this does not override `UBUNTU_MENUPROXY=0`.
-- `run-on-wayland`: allow native Wayland applications (default `true`);
-  X11 and Xwayland applications are unaffected.
-- `always-show-inner-menu`: retain application menus even when a registrar is
-  available. Changes apply to running applications; export remains enabled.
+To restore the default, replace `set` with `reset` and omit `true`.
+To disable export for one application, launch it with `UBUNTU_MENUPROXY=0`.
 
-Restart applications after changing the lists or `run-on-wayland`, since these
-control module initialization. Without an installed schema the module keeps
-its built-in defaults. For an uninstalled build, set
-`GSETTINGS_SCHEMA_DIR=$PWD/build/schemas` when launching an application.
+If GTK3 menus never appear, check that `GTK_MODULES` includes
+`appmenu-gtk-module-wayland`. See [GTK3 session setup and settings](docs/packaging.md#gtk3-session-setup)
+for the optional systemd user service and per-application exclusions.
 
-###
+### Per-application exceptions
 
----
-Application Menu GTK+ Module
----
+GTK4 and GTK3 each have a separate `blacklist` for disabling menu export.
+Both use the exact, case-sensitive GLib program name (`g_get_prgname()`),
+which can differ from the executable name.
 
-This is renamed port of [Launchpad repository](https://launchpad.net/unity-gtk-module) of Unity GTK+ Module.
+Check the current list before editing it. Each `set` replaces the entire
+list, so include any entries you want to keep. Restart affected applications
+after changing a list.
 
-Unity GTK+ Module is small GTK Module than strips menus from all GTK programs, converts to MenuModel and send to AppMenu.
-Ubuntu users now does not need to install this.
+#### GTK4 exceptions
 
-**REQUIRED DEPENDENCES**
-
-*All:*
- * GLib (>= 2.50.0)
- * GTK+ (>= 3.22.0)
-
-*Demos*
- * valac (>= 0.24.0)
- 
----
-Usage Instructions
----
-Use the installed session script or the optional systemd user service described
-above. For manual activation in the current shell, source the script:
+The GTK4 blacklist is empty by default. To exclude HandBrake, run
 
 ```sh
-. /etc/profile.d/appmenu-gtk-module-wayland.sh
+gsettings get org.appmenu.gtk4-module.wayland blacklist
+gsettings set org.appmenu.gtk4-module.wayland blacklist "['fr.handbrake.ghb']"
 ```
 
-Use the configured profile directory if you overrode its installation location.
-Session variables may become available only after login profiles have run; in
-that case use the user service after the desktop imports its session environment.
-Do not set the module unconditionally in GTK settings, XSettings or `.bashrc`:
-that would bypass Wayland session detection. Remove any such older configuration
-before relying on automatic selection. Log out and back in after installation.
-
-### Regression tests
-
-Tests require Python 3, D-Bus, Xvfb and xauth in addition to the GTK 3,
-libdbusmenu-gtk3, Wayland and X11 development dependencies.
-
-With CMake and Ninja:
+To restore the default list, run
 
 ```sh
-cmake -S . -B build -G Ninja -DBUILD_TESTS=ON
-cmake --build build
-ctest --test-dir build --output-on-failure
+gsettings reset org.appmenu.gtk4-module.wayland blacklist
 ```
 
-With Meson:
+#### GTK3 exceptions
+
+GTK3 also provides a `whitelist` that overrides both the configured
+`blacklist` and the [built-in exclusions](src/blacklist.c).
+It cannot override `UBUNTU_MENUPROXY=0`.
 
 ```sh
-meson setup build-meson -Dtests=true
-meson compile -C build-meson
-meson test -C build-meson --print-errorlogs
+gsettings get org.appmenu.gtk-module.wayland blacklist
+gsettings get org.appmenu.gtk-module.wayland whitelist
 ```
 
-The suite checks mnemonic forwarding, GTK action fallback, menu export lifecycle
-and recovery from initial session-bus connection failures without requiring Plasma.
-Check actual popup placement separately with Material in a Plasma Wayland session,
-using both native Wayland applications and Xwayland applications (`GDK_BACKEND=x11`).
+For example, to add Mousepad and Geany to the default list and override the built-in
+exclusion for Emacs, run the following commands.
 
-See [Testing and appmenu integration](docs/testing.md) for cross-compilation,
-test isolation, integration checks and supported recovery behavior.
+```sh
+gsettings set org.appmenu.gtk-module.wayland blacklist "['anjuta', 'freeciv', 'freeciv-gtk3', 'glade', 'gwyddion', 'mousepad', 'geany']"
+gsettings set org.appmenu.gtk-module.wayland whitelist "['emacs']"
+```
 
-The CMake `settings` test uses the compiled build schema and an isolated memory
-backend to check blacklist/whitelist precedence, live inner-menu changes and
-X11 startup with Wayland disabled. Native Wayland startup should additionally
-be checked in a Wayland session with `run-on-wayland` both enabled and disabled.
+To clear all custom exceptions and restore the GSettings defaults, run
+
+```sh
+gsettings reset org.appmenu.gtk-module.wayland blacklist
+gsettings reset org.appmenu.gtk-module.wayland whitelist
+```
+
+## For distributions
+
+Use CMake for packages that include GTK4. Use the flags below to select
+which modules to build.
+
+| Package contents | CMake flags |
+| :--- | :--- |
+| GTK3 and GTK4 | Default |
+| GTK3 only | `-DBUILD_GTK4=OFF` |
+| GTK4 only | `-DBUILD_GTK3=OFF -DBUILD_GTK4=ON` |
+
+Stage the configured build with `DESTDIR="$pkgdir" cmake --install build`,
+where `pkgdir` is the absolute staging directory. For either module, use the
+distribution’s GLib schema trigger. GTK4 installs into the standard
+`gtk-4.0/<gtk_binary_version>/immodules` directory under the library directory.
+
+See the [packaging guide](docs/packaging.md) for install paths, upgrades,
+cross-compilation and the GTK3-only Meson build.
+See [Testing and integration](docs/testing.md) for regression tests and manual checks.

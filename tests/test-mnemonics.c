@@ -16,6 +16,7 @@ static GDBusConnection *test_bus_get_finish(GAsyncResult *result, GError **error
 #define g_bus_get test_bus_get
 #define g_bus_get_finish test_bus_get_finish
 #include "../src/datastructs.c"
+#include "../src/support.c"
 #undef dbusmenu_gtk_parse_menu_structure
 #undef g_bus_get
 #undef g_bus_get_finish
@@ -419,8 +420,7 @@ static void test_parse_failure(void)
     g_assert_cmpuint(parse_failures, >, failures);
     WindowData *data = gtk_window_peek_window_data(GTK_WINDOW(test_window));
     g_assert_null(data->menus);
-    g_assert_null(data->dbusmenu_servers);
-    g_assert_null(data->appmenu_request);
+    g_assert_null(data->published_server);
     g_assert_cmpuint(bus_requests, ==, before);
     assert_export(test_window, NULL);
     assert_native_menu_path(test_window, "_GTK_MENUBAR_OBJECT_PATH", "/native/menubar");
@@ -450,6 +450,97 @@ static void test_parse_failure(void)
     drain();
 }
 
+static void application_settings_changed(GtkSettings *settings, GParamSpec *pspec, GtkWidget *widget)
+{
+    (void)settings;
+    (void)pspec;
+    gtk_widget_queue_resize(widget);
+}
+
+static void test_bar_reuse(void)
+{
+    ensure_test_hooks();
+    GtkWidget *first = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(first), box);
+    GtkWidget *menubar = g_object_ref(append_bar(box));
+    GtkSettings *settings = gtk_widget_get_settings(menubar);
+    gulong handler = g_signal_connect(settings, "notify::gtk-shell-shows-menubar",
+                                     G_CALLBACK(application_settings_changed), menubar);
+    gtk_widget_show_all(first);
+    assert_export(first, menubar);
+    MenuShellData *shell = gtk_menu_shell_peek_menu_shell_data(GTK_MENU_SHELL(menubar));
+
+    gtk_window_connect_menu_shell(GTK_WINDOW(first), GTK_MENU_SHELL(menubar));
+    WindowData *data = gtk_window_peek_window_data(GTK_WINDOW(first));
+    g_assert_cmpuint(g_slist_length(data->menus), ==, 1);
+
+    /* Exercise teardown after the window has already dropped its data. */
+    g_object_set_qdata(G_OBJECT(first), appmenu_gtk_wayland_window_data_quark(), NULL);
+    gtk_container_remove(GTK_CONTAINER(box), menubar);
+    g_assert_true(g_signal_handler_is_connected(settings, handler));
+    g_assert_null(shell->window);
+    g_assert_null(shell->server);
+    gtk_widget_destroy(first);
+
+    GtkWidget *second = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_container_add(GTK_CONTAINER(second), menubar);
+    gtk_widget_show_all(second);
+    assert_export(second, menubar);
+    g_assert_true(shell->window == GTK_WINDOW(second));
+    gtk_container_remove(GTK_CONTAINER(second), menubar);
+    g_assert_null(shell->window);
+    assert_export(second, NULL);
+    g_signal_handler_disconnect(settings, handler);
+    gtk_widget_destroy(second);
+    g_object_unref(menubar);
+    drain();
+}
+
+static void test_hidden_menubar(void)
+{
+    ensure_test_hooks();
+    GtkWidget *owner = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(owner), box);
+    GtkWidget *inactive = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(box), inactive);
+    GtkWidget *unused = append_bar(inactive);
+    gtk_widget_hide(unused);
+    GtkWidget *menubar = append_bar(box);
+    gtk_widget_hide(menubar);
+    GtkWidget *command = gtk_menu_item_new_with_label("Open");
+    g_signal_connect(command, "activate", G_CALLBACK(activated), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(menubar), command);
+    gtk_widget_show(command);
+    gtk_widget_show(box);
+    gtk_widget_show(owner);
+    assert_export(owner, menubar);
+    g_assert_false(gtk_widget_get_realized(unused));
+    g_assert_false(gtk_widget_get_visible(menubar));
+    g_assert_false(gtk_widget_get_mapped(menubar));
+
+    DbusmenuMenuitem *item = dbusmenu_gtk_parse_get_cached_item(command);
+    g_assert_nonnull(item);
+    guint before = activations;
+    dbusmenu_menuitem_handle_event(item, "clicked", NULL, GDK_CURRENT_TIME);
+    drain();
+    g_assert_cmpuint(activations, ==, before + 1);
+    gtk_widget_destroy(menubar);
+    drain();
+    assert_export(owner, NULL);
+
+    /* A hidden bar must not displace an existing export on remap. */
+    gtk_widget_hide(owner);
+    gtk_widget_show(inactive);
+    GtkWidget *visible = append_bar(box);
+    gtk_widget_show(owner);
+    assert_export(owner, visible);
+    g_assert_false(gtk_widget_get_realized(unused));
+    gtk_widget_destroy(owner);
+    drain();
+}
+
 static void test_export_lifecycle(void)
 {
     name("RequestName", "org.kde.kappmenuview");
@@ -466,12 +557,12 @@ static void test_export_lifecycle(void)
     assert_export(test_window, second);
     assert_mnemonic_forwarded(first, FALSE);
     assert_mnemonic_forwarded(second, TRUE);
-    /* A server retained by a bar is not enough if it is absent from the list. */
+    /* A local server alone must not receive global mnemonics. */
     WindowData *window_data = gtk_window_peek_window_data(GTK_WINDOW(test_window));
-    GSList *saved = window_data->dbusmenu_servers;
-    window_data->dbusmenu_servers = NULL;
+    DbusmenuServer *saved = window_data->published_server;
+    window_data->published_server = NULL;
     assert_mnemonic_forwarded(second, FALSE);
-    window_data->dbusmenu_servers = saved;
+    window_data->published_server = saved;
     /* Removing a non-published menu must preserve the newest export. */
     gtk_widget_destroy(first);
     assert_export(test_window, second);
@@ -495,50 +586,8 @@ static void test_export_lifecycle(void)
     gtk_widget_realize(fresh);
     assert_export(test_window, fresh);
     assert_mnemonic_forwarded(fresh, TRUE);
-    /* Async failures withdraw the export, retry, and back off without blocking. */
-    WindowData *fresh_data = gtk_window_peek_window_data(GTK_WINDOW(test_window));
-    fail_session_bus = TRUE;
-    update_window_appmenu(GTK_WINDOW(test_window), fresh_data);
-    g_assert_nonnull(fresh_data->appmenu_request);
-    assert_export(test_window, NULL);
-    assert_mnemonic_forwarded(fresh, FALSE);
-    drain();
-    g_assert_cmpuint(fresh_data->appmenu_retry_id, !=, 0);
-    g_assert_cmpuint(fresh_data->appmenu_retry_delay, ==, 2);
-    guint previous_retry = fresh_data->appmenu_retry_id;
-    /* Force the next attempt; the GTK loop must continue processing. */
-    update_window_appmenu(GTK_WINDOW(test_window), fresh_data);
-    g_assert_null(g_main_context_find_source_by_id(NULL, previous_retry));
-    drain();
-    g_assert_cmpuint(fresh_data->appmenu_retry_delay, ==, 4);
-    for (guint attempt = 0; attempt < 5; attempt++) {
-        update_window_appmenu(GTK_WINDOW(test_window), fresh_data);
-        drain();
-    }
-    g_assert_cmpuint(fresh_data->appmenu_retry_delay, ==, 30);
-    /* Return to a short retry to keep this integration test bounded. */
-    fresh_data->appmenu_retry_delay = 1;
-    update_window_appmenu(GTK_WINDOW(test_window), fresh_data);
-    drain();
-    fail_session_bus = FALSE;
-    assert_export(test_window, fresh);
-    assert_mnemonic_forwarded(fresh, TRUE);
-    g_assert_cmpuint(fresh_data->appmenu_retry_id, ==, 0);
-    g_assert_cmpuint(fresh_data->appmenu_retry_delay, ==, 0);
-    fail_session_bus = TRUE;
-    update_window_appmenu(GTK_WINDOW(test_window), fresh_data);
-    drain();
-    guint pending_retry = fresh_data->appmenu_retry_id;
-    gtk_widget_unrealize(fresh);
-    g_assert_null(g_main_context_find_source_by_id(NULL, pending_retry));
-    gtk_widget_realize(fresh);
-    drain();
-    pending_retry = fresh_data->appmenu_retry_id;
-    g_assert_cmpuint(pending_retry, !=, 0);
     gtk_widget_destroy(test_window);
-    fail_session_bus = FALSE;
     drain();
-    g_assert_null(g_main_context_find_source_by_id(NULL, pending_retry));
     name("ReleaseName", "org.kde.kappmenuview");
 }
 
@@ -557,22 +606,46 @@ static void complete_delayed_requests(void)
 static void test_initial_bus_failure(void)
 {
     ensure_test_hooks();
+    clear_name_watchers();
     fail_session_bus = TRUE;
+    watch_registrar_dbus();
     GtkWidget *test_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(test_window), box);
     GtkWidget *menubar = append_bar(box);
+    GtkSettings *settings = gtk_widget_get_settings(menubar);
+    gboolean previous;
+    g_object_get(settings, "gtk-shell-shows-menubar", &previous, NULL);
+    g_object_set(settings, "gtk-shell-shows-menubar", TRUE, NULL);
     gtk_widget_show_all(test_window);
+    g_assert_true(gtk_widget_shell_shows_menubar(menubar));
     WindowData *data = gtk_window_peek_window_data(GTK_WINDOW(test_window));
     g_assert_nonnull(data);
     g_assert_null(gtk_menu_shell_get_menu_shell_data(GTK_MENU_SHELL(menubar))->server);
     g_assert_nonnull(gtk_menu_shell_get_menu_shell_data(GTK_MENU_SHELL(menubar))->pending_root);
     drain();
     assert_export(test_window, NULL);
-    g_assert_cmpuint(data->appmenu_retry_id, !=, 0);
-    fail_session_bus = FALSE;
+    g_assert_cmpint(gtk_widget_get_allocated_height(menubar), >, 1);
+    g_assert_cmpuint(watcher_retry_id, !=, 0);
+    guint before = bus_requests;
+    for (guint next = 2; next <= 32; next *= 2) {
+        g_assert_cmpuint(watcher_retry_delay, ==, MIN(next, 30));
+        watch_registrar_dbus();
+        g_assert_cmpuint(bus_requests, ==, before);
+        /* Dispatch the scheduled retry without waiting for the backoff. */
+        if (next == 32)
+            fail_session_bus = FALSE;
+        g_source_set_ready_time(g_main_context_find_source_by_id(NULL, watcher_retry_id), 0);
+        drain();
+        before++;
+        g_assert_cmpuint(bus_requests, ==, before);
+    }
+    g_assert_cmpuint(watcher_retry_id, ==, 0);
+    g_assert_cmpuint(watcher_retry_delay, ==, 0);
     /* No realize, connect, or explicit update after the bus becomes available. */
     assert_export(test_window, menubar);
+    g_assert_cmpint(gtk_widget_get_allocated_height(menubar), <=, 1);
+    g_object_set(settings, "gtk-shell-shows-menubar", previous, NULL);
     gtk_widget_destroy(test_window);
     drain();
 }
@@ -626,7 +699,7 @@ static void test_real_initial_bus_failure(void)
     WindowData *data = gtk_window_peek_window_data(GTK_WINDOW(test_window));
     g_assert_nonnull(data);
     g_assert_null(data->published_server);
-    g_assert_cmpuint(data->appmenu_retry_id, !=, 0);
+    g_assert_cmpuint(watcher_retry_id, !=, 0);
     g_assert_false(appmenu_registrar_present());
     g_assert_false(appmenu_mnemonic_receiver_present());
     /* The pending model must still track changes made before registration. */
@@ -704,11 +777,182 @@ static gboolean heartbeat(gpointer data)
     return G_SOURCE_REMOVE;
 }
 
-static void test_slow_bus_cancellation(void)
+static GtkWidget *append_icon_item(GtkWidget *shell)
+{
+    GtkWidget *entry = gtk_menu_item_new();
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_container_add(GTK_CONTAINER(entry), row);
+    gtk_container_add(GTK_CONTAINER(row), gtk_image_new_from_icon_name("document-open", GTK_ICON_SIZE_MENU));
+    gtk_container_add(GTK_CONTAINER(row), gtk_label_new("Open"));
+    gtk_menu_shell_append(GTK_MENU_SHELL(shell), entry);
+    gtk_widget_show_all(entry);
+    return entry;
+}
+
+static void test_dynamic_icons(void)
 {
     ensure_test_hooks();
+    GtkWidget *owner = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(owner), box);
+    GtkWidget *menubar = append_bar(box);
+    gtk_widget_show_all(owner);
+    assert_export(owner, menubar);
+    drain();
+
+    GtkWidget *top = append_icon_item(menubar);
+    GtkWidget *submenu = gtk_menu_new();
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(top), submenu);
+    drain();
+    DbusmenuMenuitem *item = dbusmenu_gtk_parse_get_cached_item(top);
+    g_assert_nonnull(item);
+    g_assert_cmpstr(dbusmenu_menuitem_property_get(item, "icon-name"), ==, "document-open");
+
+    /* Populate the submenu after its parent has already been exported. */
+    GtkWidget *entries[16];
+    for (guint i = 0; i < G_N_ELEMENTS(entries); i++)
+        entries[i] = append_icon_item(submenu);
+    gtk_widget_destroy(append_icon_item(submenu));
+    drain();
+    for (guint i = 0; i < G_N_ELEMENTS(entries); i++) {
+        item = dbusmenu_gtk_parse_get_cached_item(entries[i]);
+        g_assert_nonnull(item);
+        g_assert_cmpstr(dbusmenu_menuitem_property_get(item, "icon-name"), ==, "document-open");
+    }
+
+    /* Attach a submenu to an item whose insertion has already been processed. */
+    GtkWidget *late = gtk_menu_new();
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(entries[0]), late);
+    drain();
+    GtkWidget *child = append_icon_item(late);
+    drain();
+    item = dbusmenu_gtk_parse_get_cached_item(child);
+    g_assert_nonnull(item);
+    g_assert_cmpstr(dbusmenu_menuitem_property_get(item, "icon-name"), ==, "document-open");
+    gtk_widget_destroy(owner);
+    drain();
+}
+
+static void test_menu_icons(void)
+{
+    GtkWidget *entry = g_object_ref_sink(gtk_menu_item_new());
+    GtkWidget *image = gtk_image_new_from_icon_name("document-open", GTK_ICON_SIZE_MENU);
+    gtk_container_add(GTK_CONTAINER(entry), image);
+    DbusmenuMenuitem *item = dbusmenu_menuitem_new();
+    fix_dbusmenu_icon(GTK_MENU_ITEM(entry), item);
+    g_assert_cmpstr(dbusmenu_menuitem_property_get(item, "icon-name"), ==, "document-open");
+
+    GdkPixbuf *pixbuf = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, 16, 16);
+    gdk_pixbuf_fill(pixbuf, 0x336699ff);
+    g_object_add_weak_pointer(G_OBJECT(pixbuf), (gpointer *)&pixbuf);
+    gtk_image_set_from_pixbuf(GTK_IMAGE(image), pixbuf);
+    g_object_unref(pixbuf);
+    /* Preserve the original export when libdbusmenu already has an icon. */
+    fix_dbusmenu_icon(GTK_MENU_ITEM(entry), item);
+    g_assert_null(dbusmenu_menuitem_property_get_variant(item, "icon-data"));
+    g_object_unref(item);
+
+    item = dbusmenu_menuitem_new();
+    fix_dbusmenu_icon(GTK_MENU_ITEM(entry), item);
+    GVariant *data = dbusmenu_menuitem_property_get_variant(item, "icon-data");
+    g_assert_nonnull(data);
+    g_assert_nonnull(pixbuf);
+    gtk_image_clear(GTK_IMAGE(image));
+    g_assert_null(pixbuf);
+
+    /* Decode the exported PNG through the non-pixbuf GIcon path. */
+    g_autoptr(GBytes) bytes = g_variant_get_data_as_bytes(data);
+    g_autoptr(GIcon) icon = g_bytes_icon_new(bytes);
+    g_autoptr(GdkPixbuf) decoded = resolve_pixbuf_for_icon(entry, icon);
+    g_assert_nonnull(decoded);
+    g_assert_cmpuint(gdk_pixbuf_get_pixels(decoded)[0], ==, 0x33);
+    g_object_unref(item);
+    g_object_unref(entry);
+}
+
+static void test_menu_publication(void)
+{
+    ensure_test_hooks();
+    GtkWidget *widget = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWindow *owner = GTK_WINDOW(widget);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(widget), box);
+    GtkWidget *menubar = append_bar(box);
+    gtk_widget_show_all(widget);
+    MenuShellData *shell = gtk_menu_shell_peek_menu_shell_data(GTK_MENU_SHELL(menubar));
+    WindowData *data = gtk_window_peek_window_data(owner);
+    guint before = bus_requests;
+
+    /* Stop between server construction and libdbusmenu's async registration. */
+    gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    while (shell->server == NULL && g_get_monotonic_time() < deadline)
+        g_main_context_iteration(NULL, FALSE);
+    g_assert_nonnull(shell->server);
+    g_assert_null(data->published_server);
+    gtk_window_republish_appmenu(owner);
+    assert_export(widget, NULL);
+    assert_export(widget, menubar);
+
+    /* Simulate losing the surface address using the X11 backend under Xvfb. */
+    DbusmenuServer *server = shell->server;
+    for (guint i = 0; i < 3; i++) {
+        appmenu_set_address(gtk_widget_get_window(widget), NULL, NULL);
+        assert_export(widget, NULL);
+        gtk_window_republish_appmenu(owner);
+        g_assert_true(data->published_server == server);
+        assert_export(widget, menubar);
+    }
+    g_assert_cmpuint(bus_requests, ==, before);
+    gtk_widget_destroy(widget);
+    drain();
+}
+
+static void test_closed_session_bus(void)
+{
+    /* Other GTK tests can retain GIO's cached connection. */
+    if (!g_test_subprocess()) {
+        g_test_trap_subprocess(NULL, 10 * G_TIME_SPAN_SECOND, 0);
+        g_test_trap_assert_passed();
+        return;
+    }
+    /* With every name already absent, no further vanished callback is due. */
+    drain();
+    for (guint i = 0; i < G_N_ELEMENTS(WATCHED_NAMES); i++)
+        g_assert_false(bus_name_present[i]);
+    assert_export(window, bar);
+    guint before = bus_requests;
+    g_assert_true(g_dbus_connection_close_sync(bus, NULL, NULL));
+    drain();
+    g_assert_null(session_bus);
+    g_assert_cmpuint(watcher_retry_id, !=, 0);
+    assert_export(window, NULL);
+
+    /* GIO may still return the closed singleton while the host holds it. */
+    delay_session_bus = TRUE;
+    g_source_set_ready_time(g_main_context_find_source_by_id(NULL, watcher_retry_id), 0);
+    drain();
+    delay_session_bus = FALSE;
+    complete_delayed_requests();
+    g_assert_null(session_bus);
+    g_assert_cmpuint(watcher_retry_id, !=, 0);
+    g_clear_object(&bus);
+    g_source_set_ready_time(g_main_context_find_source_by_id(NULL, watcher_retry_id), 0);
+    drain();
+    g_assert_nonnull(session_bus);
+    g_assert_false(g_dbus_connection_is_closed(session_bus));
+    g_assert_cmpuint(bus_requests, ==, before + 2);
+    bus = g_object_ref(session_bus);
+    assert_export(window, bar);
+}
+
+static void test_shared_bus_lookup(void)
+{
+    ensure_test_hooks();
+    clear_name_watchers();
+    assert_export(window, NULL);
     delay_session_bus = TRUE;
     guint before = bus_requests;
+    watch_registrar_dbus();
     GtkWidget *test_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(test_window), box);
@@ -716,7 +960,15 @@ static void test_slow_bus_cancellation(void)
     gtk_widget_show_all(test_window);
     WindowData *data = gtk_window_peek_window_data(GTK_WINDOW(test_window));
     g_assert_cmpuint(bus_requests, ==, before + 1);
-    GCancellable *original = g_object_ref(data->appmenu_request);
+    GtkWidget *other = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    GtkWidget *other_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(other), other_box);
+    append_bar(other_box);
+    gtk_widget_show_all(other);
+    GtkWidget *weak_window = other;
+    g_object_add_weak_pointer(G_OBJECT(other), (gpointer *)&weak_window);
+    gtk_widget_destroy(other);
+    g_assert_null(weak_window);
     gboolean ticked = FALSE;
     g_idle_add(heartbeat, &ticked);
     drain();
@@ -724,27 +976,22 @@ static void test_slow_bus_cancellation(void)
     g_assert_null(data->published_server);
     /* A slow reply must not trigger overlapping timer-based requests. */
     g_assert_cmpuint(bus_requests, ==, before + 1);
-    g_assert_cmpuint(data->appmenu_retry_id, ==, 0);
+    g_assert_cmpuint(watcher_retry_id, ==, 0);
     GtkWidget *second = append_bar(box);
-    g_assert_true(g_cancellable_is_cancelled(original));
-    g_object_unref(original);
-    gtk_widget_destroy(second);
+    g_assert_cmpuint(g_list_length(delayed_requests), ==, 1);
+    MenuShellData *shell = gtk_menu_shell_peek_menu_shell_data(GTK_MENU_SHELL(second));
+    g_assert_nonnull(shell->pending_root);
+    g_object_ref(second);
+    gtk_container_remove(GTK_CONTAINER(box), second);
+    g_assert_null(shell->pending_root);
+    g_object_unref(second);
     delay_session_bus = FALSE;
     complete_delayed_requests();
     assert_export(test_window, first);
-    g_assert_cmpuint(data->appmenu_retry_id, ==, 0);
-    /* A reply after destruction must neither retain nor resurrect the window. */
-    delay_session_bus = TRUE;
-    update_window_appmenu(GTK_WINDOW(test_window), data);
-    GCancellable *pending = g_object_ref(data->appmenu_request);
-    GtkWidget *weak_window = test_window;
-    g_object_add_weak_pointer(G_OBJECT(test_window), (gpointer *)&weak_window);
+    g_assert_cmpuint(watcher_retry_id, ==, 0);
+    assert_export(window, bar);
+    g_assert_cmpuint(bus_requests, ==, before + 1);
     gtk_widget_destroy(test_window);
-    g_assert_true(g_cancellable_is_cancelled(pending));
-    g_object_unref(pending);
-    g_assert_null(weak_window);
-    delay_session_bus = FALSE;
-    complete_delayed_requests();
     g_assert_null(delayed_requests);
 }
 
@@ -794,7 +1041,7 @@ static void test_application_menubar(void)
         g_assert_nonnull(native_path);
         g_free(native_path);
         WindowData *native_data = gtk_window_peek_window_data(GTK_WINDOW(native_window));
-        g_assert_null(native_data->dbusmenu_servers);
+        g_assert_null(native_data->published_server);
         gtk_widget_destroy(native_window);
         GtkWidget *test_window = gtk_application_window_new(app);
         gtk_container_add(GTK_CONTAINER(test_window), gtk_label_new("Application menu regression"));
@@ -970,12 +1217,18 @@ int main(int argc, char **argv)
     g_test_add_func("/appmenu/duplicate-mnemonics", test_duplicate_mnemonics);
     g_test_add_func("/appmenu/mnemonics", test_mnemonics);
     g_test_add_func("/appmenu/viewer-settings", test_viewer_settings);
+    g_test_add_func("/appmenu/hidden-menubar", test_hidden_menubar);
     g_test_add_func("/appmenu/export-lifecycle", test_export_lifecycle);
+    g_test_add_func("/appmenu/bar-reuse", test_bar_reuse);
     g_test_add_func("/appmenu/parse-failure", test_parse_failure);
     g_test_add_func("/appmenu/initial-bus-failure", test_initial_bus_failure);
-    g_test_add_func("/appmenu/slow-bus-cancellation", test_slow_bus_cancellation);
+    g_test_add_func("/appmenu/dynamic-icons", test_dynamic_icons);
+    g_test_add_func("/appmenu/menu-icons", test_menu_icons);
+    g_test_add_func("/appmenu/menu-publication", test_menu_publication);
+    g_test_add_func("/appmenu/shared-bus-lookup", test_shared_bus_lookup);
     g_test_add_func("/appmenu/application-menubar", test_application_menubar);
     g_test_add_func("/appmenu/native-menu-path-release", test_native_menu_path_release);
+    g_test_add_func("/appmenu/closed-session-bus", test_closed_session_bus);
     int result = g_test_run();
     gtk_widget_destroy(window);
     g_object_unref(bus);
