@@ -7,6 +7,7 @@
   systemd,
   dbus,
   gtk3,
+  gtk4,
   libdbusmenu-gtk3,
   libx11,
   wayland,
@@ -29,6 +30,7 @@ stdenv.mkDerivation {
 
   buildInputs = [
     gtk3
+    gtk4 # provides gtk4-wayland.pc for the GTK 4 Wayland backend
     libdbusmenu-gtk3 # provides dbusmenu-gtk3-0.4 and dbusmenu-glib-0.4
     libx11
     wayland
