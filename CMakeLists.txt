@@ -10,6 +10,48 @@ endif()
 include(GNUInstallDirs)
 
 find_package(PkgConfig REQUIRED)
+option(BUILD_GTK3 "Build the GTK3 module" ON)
+set(BUILD_GTK4 ON CACHE STRING "Build the GTK4 module (AUTO, ON or OFF)")
+set_property(CACHE BUILD_GTK4 PROPERTY STRINGS AUTO ON OFF)
+option(BUILD_TESTS "Build test applications" OFF)
+
+if(BUILD_GTK4 STREQUAL "AUTO")
+    pkg_check_modules(GTK4_WAYLAND QUIET gtk4-wayland)
+    set(BUILD_GTK4 "${GTK4_WAYLAND_FOUND}")
+endif()
+if(NOT BUILD_GTK3 AND NOT BUILD_GTK4)
+    return()
+endif()
+
+set(SCHEMA_INSTALL_DIR "${CMAKE_INSTALL_DATADIR}/glib-2.0/schemas")
+find_program(GLIB_COMPILE_SCHEMAS glib-compile-schemas REQUIRED NO_CMAKE_FIND_ROOT_PATH)
+set(SCHEMA_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/schemas")
+file(MAKE_DIRECTORY "${SCHEMA_BUILD_DIR}")
+if(BUILD_GTK3)
+    install(FILES data/org.appmenu.gtk-module.wayland.gschema.xml DESTINATION "${SCHEMA_INSTALL_DIR}")
+endif()
+if(BUILD_GTK4)
+    install(FILES data/org.appmenu.gtk4-module.wayland.gschema.xml DESTINATION "${SCHEMA_INSTALL_DIR}")
+endif()
+configure_file(cmake/InstallSchemas.cmake.in InstallSchemas.cmake @ONLY)
+install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/InstallSchemas.cmake")
+
+add_custom_command(OUTPUT "${SCHEMA_BUILD_DIR}/gschemas.compiled"
+    COMMAND "${GLIB_COMPILE_SCHEMAS}" --strict --targetdir "${SCHEMA_BUILD_DIR}" "${PROJECT_SOURCE_DIR}/data"
+    DEPENDS data/org.appmenu.gtk-module.wayland.gschema.xml data/org.appmenu.gtk4-module.wayland.gschema.xml
+    VERBATIM)
+add_custom_target(appmenu-schemas ALL DEPENDS "${SCHEMA_BUILD_DIR}/gschemas.compiled")
+
+if(BUILD_GTK4)
+    if(BUILD_TESTS)
+        enable_testing()
+    endif()
+    add_subdirectory(src/gtk-4.0 gtk4)
+endif()
+if(NOT BUILD_GTK3)
+    return()
+endif()
+
 pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
 pkg_check_modules(DBUSMENU_GTK3 REQUIRED IMPORTED_TARGET dbusmenu-gtk3-0.4)
 pkg_check_modules(DBUSMENU_GLIB REQUIRED IMPORTED_TARGET dbusmenu-glib-0.4)
@@ -45,19 +87,6 @@ set(GTK_MODULE_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/gtk-3.0/modules" CACHE STRIN
     "GTK 3 module installation directory")
 set(PROFILE_INSTALL_DIR "/etc/profile.d" CACHE STRING
     "Session environment script installation directory")
-set(SCHEMA_INSTALL_DIR "${CMAKE_INSTALL_DATADIR}/glib-2.0/schemas")
-find_program(GLIB_COMPILE_SCHEMAS glib-compile-schemas REQUIRED NO_CMAKE_FIND_ROOT_PATH)
-set(SCHEMA_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/schemas")
-file(MAKE_DIRECTORY "${SCHEMA_BUILD_DIR}")
-# Remove only the obsolete generated copy when reconfiguring an older build.
-file(REMOVE "${SCHEMA_BUILD_DIR}/org.appmenu.gtk-module.gschema.xml")
-configure_file(data/org.appmenu.gtk-module.wayland.gschema.xml
-    "${SCHEMA_BUILD_DIR}/org.appmenu.gtk-module.wayland.gschema.xml" COPYONLY)
-add_custom_command(OUTPUT "${SCHEMA_BUILD_DIR}/gschemas.compiled"
-    COMMAND "${GLIB_COMPILE_SCHEMAS}" --strict "${SCHEMA_BUILD_DIR}"
-    DEPENDS "${SCHEMA_BUILD_DIR}/org.appmenu.gtk-module.wayland.gschema.xml"
-    VERBATIM)
-add_custom_target(appmenu-schemas ALL DEPENDS "${SCHEMA_BUILD_DIR}/gschemas.compiled")
 install(TARGETS appmenu-gtk-module-wayland LIBRARY DESTINATION "${GTK_MODULE_INSTALL_DIR}")
 install(PROGRAMS appmenu-gtk-module-wayland.sh DESTINATION "${PROFILE_INSTALL_DIR}")
 
@@ -76,12 +105,6 @@ if(SYSTEMD_FOUND)
     endif()
 endif()
 
-install(FILES data/org.appmenu.gtk-module.wayland.gschema.xml DESTINATION "${SCHEMA_INSTALL_DIR}")
-configure_file(cmake/InstallSchemas.cmake.in InstallSchemas.cmake @ONLY)
-install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/InstallSchemas.cmake")
-
-option(BUILD_TESTS "Build test applications" OFF)
-
 if(BUILD_TESTS)
     set(TEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tests")
 
@@ -95,7 +118,9 @@ if(BUILD_TESTS)
         "${TEST_DIR}/test-session-environment.py")
     get_target_property(MODULE_SOURCES appmenu-gtk-module-wayland SOURCES)
     list(REMOVE_ITEM MODULE_SOURCES "${SRC_DIR}/datastructs.c")
-    add_executable(test-mnemonics "${TEST_DIR}/test-mnemonics.c" ${MODULE_SOURCES})
+    set(MNEMONIC_SOURCES ${MODULE_SOURCES})
+    list(REMOVE_ITEM MNEMONIC_SOURCES "${SRC_DIR}/support.c")
+    add_executable(test-mnemonics "${TEST_DIR}/test-mnemonics.c" ${MNEMONIC_SOURCES})
     target_include_directories(test-mnemonics PRIVATE "${GENERATED_DIR}" "${LIB_DIR}")
     target_link_libraries(test-mnemonics PkgConfig::GTK3 PkgConfig::DBUSMENU_GTK3
         PkgConfig::DBUSMENU_GLIB PkgConfig::WAYLAND_CLIENT PkgConfig::X11)

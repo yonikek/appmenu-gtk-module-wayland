@@ -37,11 +37,7 @@
 DbusmenuMenuitem *dbusmenu_gtk_parse_get_cached_item(GtkWidget *widget);
 
 G_GNUC_INTERNAL G_DEFINE_QUARK(appmenu_gtk_wayland_window_data, appmenu_gtk_wayland_window_data);
-G_DEFINE_BOXED_TYPE(WindowData, appmenu_gtk_wayland_window_data, (GBoxedCopyFunc)window_data_copy,
-                    (GBoxedFreeFunc)window_data_free);
 G_GNUC_INTERNAL G_DEFINE_QUARK(appmenu_gtk_wayland_menu_shell_data, appmenu_gtk_wayland_menu_shell_data);
-G_DEFINE_BOXED_TYPE(MenuShellData, appmenu_gtk_wayland_menu_shell_data, (GBoxedCopyFunc)menu_shell_data_copy,
-                    (GBoxedFreeFunc)menu_shell_data_free);
 
 G_GNUC_INTERNAL WindowData *window_data_new(void)
 {
@@ -58,12 +54,6 @@ G_GNUC_INTERNAL void window_data_free(gpointer data)
 			g_source_remove(window_data->x11_restore_menu_paths_id);
 		g_free(window_data->x11_native_menubar_path);
 		g_free(window_data->x11_native_appmenu_path);
-		if (window_data->appmenu_retry_id != 0)
-			g_source_remove(window_data->appmenu_retry_id);
-		if (window_data->appmenu_request != NULL)
-			g_cancellable_cancel(window_data->appmenu_request);
-		g_clear_object(&window_data->appmenu_request);
-
 		if (window_data->menus != NULL)
 		{
 			GSList *menus = window_data->menus;
@@ -71,28 +61,11 @@ G_GNUC_INTERNAL void window_data_free(gpointer data)
 			g_slist_free_full(menus, g_object_unref);
 		}
 
-		if (window_data->dbusmenu_servers != NULL)
-		{
-			GSList *servers = window_data->dbusmenu_servers;
-			window_data->dbusmenu_servers = NULL;
-			g_slist_free_full(servers, g_object_unref);
-		}
-
 		if (window_data->kde_appmenu != NULL)
 			release_appmenu(window_data->kde_appmenu);
 
 		g_slice_free(WindowData, window_data);
 	}
-}
-
-G_GNUC_INTERNAL WindowData *window_data_copy(WindowData *source)
-{
-	WindowData *ret = window_data_new();
-
-	if (source->menus != NULL)
-		ret->menus = g_slist_copy_deep(source->menus, (GCopyFunc)g_object_ref, NULL);
-
-	return ret;
 }
 
 G_GNUC_INTERNAL MenuShellData *menu_shell_data_new(void)
@@ -105,37 +78,20 @@ G_GNUC_INTERNAL void menu_shell_data_free(gpointer data)
 	MenuShellData *menu_shell_data = data;
 	if (menu_shell_data != NULL)
 	{
-		if (menu_shell_data->server != NULL)
-		{
-			DbusmenuServer *server = menu_shell_data->server;
-			menu_shell_data->server = NULL;
-			g_object_unref(server);
-		}
+		g_clear_object(&menu_shell_data->server);
 		g_clear_object(&menu_shell_data->pending_root);
 		g_slice_free(MenuShellData, menu_shell_data);
 	}
 }
 
-G_GNUC_INTERNAL MenuShellData *menu_shell_data_copy(MenuShellData *source)
-{
-	MenuShellData *ret = menu_shell_data_new();
-	ret->window        = source->window;
-	return ret;
-}
-
-G_GNUC_INTERNAL bool menu_shell_data_has_window(MenuShellData *source)
-{
-	return source->window != NULL;
-}
-
 G_GNUC_INTERNAL GtkWindow *menu_shell_data_get_window(MenuShellData *source)
 {
-	return source->window;
+	return source != NULL ? source->window : NULL;
 }
 
 G_GNUC_INTERNAL MenuShellData *gtk_menu_shell_peek_menu_shell_data(GtkMenuShell *menu_shell)
 {
-	if (menu_shell == NULL || !GTK_IS_MENU_SHELL(menu_shell))
+	if (!GTK_IS_MENU_SHELL(menu_shell))
 		return NULL;
 
 	return g_object_get_qdata(G_OBJECT(menu_shell), appmenu_gtk_wayland_menu_shell_data_quark());
@@ -145,7 +101,7 @@ G_GNUC_INTERNAL MenuShellData *gtk_menu_shell_get_menu_shell_data(GtkMenuShell *
 {
 	MenuShellData *menu_shell_data;
 
-	if (menu_shell == NULL || !GTK_IS_MENU_SHELL(menu_shell))
+	if (!GTK_IS_MENU_SHELL(menu_shell))
 		return NULL;
 
 	menu_shell_data = g_object_get_qdata(G_OBJECT(menu_shell), appmenu_gtk_wayland_menu_shell_data_quark());
@@ -165,7 +121,7 @@ G_GNUC_INTERNAL MenuShellData *gtk_menu_shell_get_menu_shell_data(GtkMenuShell *
 
 G_GNUC_INTERNAL WindowData *gtk_window_peek_window_data(GtkWindow *window)
 {
-	if (window == NULL || !GTK_IS_WINDOW(window))
+	if (!GTK_IS_WINDOW(window))
 		return NULL;
 
 	return g_object_get_qdata(G_OBJECT(window), appmenu_gtk_wayland_window_data_quark());
@@ -176,7 +132,7 @@ G_GNUC_INTERNAL WindowData *gtk_window_get_window_data(GtkWindow *window)
 	WindowData *window_data = NULL;
 	GdkDisplay *display;
 
-	if (window == NULL || !GTK_IS_WINDOW(window))
+	if (!GTK_IS_WINDOW(window))
 		return NULL;
 
 	g_debug("gtk_window_get_window_data: GTK_IS_WINDOW");
@@ -194,9 +150,7 @@ G_GNUC_INTERNAL WindowData *gtk_window_get_window_data(GtkWindow *window)
 	}
 #endif
 #if (defined(GDK_WINDOWING_X11))
-#if GTK_MAJOR_VERSION == 3
 	if (GDK_IS_X11_DISPLAY(display))
-#endif
 	{
 		window_data = gtk_x11_window_get_window_data(window);
 	}
@@ -204,118 +158,109 @@ G_GNUC_INTERNAL WindowData *gtk_window_get_window_data(GtkWindow *window)
 	return window_data;
 }
 
-static void update_window_appmenu(GtkWindow *window, WindowData *data);
-
-static void free_appmenu_retry(gpointer user_data)
+static void free_weak_ref(gpointer user_data)
 {
-	GWeakRef *window_ref = user_data;
-	g_weak_ref_clear(window_ref);
-	g_free(window_ref);
+	g_weak_ref_clear(user_data);
+	g_free(user_data);
 }
 
-static gboolean retry_window_appmenu(gpointer user_data)
+static void find_hidden_menubar(GtkWidget *widget, gpointer user_data)
 {
-	GtkWindow *window = g_weak_ref_get(user_data);
-	if (window != NULL)
+	GtkWidget **bar = user_data;
+	if (*bar != NULL || !gtk_widget_get_child_visible(widget))
+		return;
+
+	if (GTK_IS_MENU_BAR(widget) && !gtk_widget_get_visible(widget))
+		*bar = widget;
+	else if (GTK_IS_CONTAINER(widget) && gtk_widget_get_mapped(widget))
+		gtk_container_foreach(GTK_CONTAINER(widget), find_hidden_menubar, bar);
+}
+
+G_GNUC_INTERNAL void gtk_window_realize_hidden_menubar(GtkWindow *window)
+{
+	WindowData *data = gtk_window_peek_window_data(window);
+	if ((data != NULL && data->menus != NULL) || gtk_window_get_window_type(window) != GTK_WINDOW_TOPLEVEL)
+		return;
+
+	/* Use the normal realize hook without showing the application's local bar. */
+	GtkWidget *bar = NULL;
+	gtk_container_foreach(GTK_CONTAINER(window), find_hidden_menubar, &bar);
+	if (bar != NULL)
+		gtk_widget_realize(bar);
+}
+
+G_GNUC_INTERNAL void gtk_window_republish_appmenu(GtkWindow *window)
+{
+	WindowData *data = gtk_window_peek_window_data(window);
+	const gchar *bus_name = appmenu_bus_name();
+	if (data == NULL || bus_name == NULL)
+		return;
+
+	GdkWindow *gdk_window = gtk_widget_get_window(GTK_WIDGET(window));
+	GSList *last = g_slist_last(data->menus);
+	if (gdk_window == NULL || last == NULL)
+		return;
+
+	MenuShellData *shell = gtk_menu_shell_peek_menu_shell_data(last->data);
+	if (shell->server == NULL || shell->pending_root != NULL)
+		return;
+
+	gchar *path = NULL;
+	g_object_get(shell->server, DBUSMENU_SERVER_PROP_DBUS_OBJECT, &path, NULL);
+	if (data->kde_appmenu != NULL)
+		release_appmenu(data->kde_appmenu);
+	data->kde_appmenu = appmenu_set_address(gdk_window, bus_name, path);
+	data->published_server = GDK_IS_X11_WINDOW(gdk_window) || data->kde_appmenu != NULL
+	    ? shell->server : NULL;
+	g_free(path);
+}
+
+/* libdbusmenu emits layout-updated after registering the object. Leave the
+ * root unset until then so a model change cannot trigger this handler first. */
+static void server_registered(DbusmenuServer *server, guint revision, gint parent, GtkMenuShell *menu)
+{
+	(void)revision;
+	(void)parent;
+	g_signal_handlers_disconnect_by_func(server, server_registered, menu);
+	MenuShellData *shell = gtk_menu_shell_peek_menu_shell_data(menu);
+	if (shell == NULL || shell->server != server || shell->window == NULL)
+		return;
+
+	WindowData *data = gtk_window_peek_window_data(shell->window);
+	if (data == NULL)
+		return;
+	dbusmenu_server_set_root(server, shell->pending_root);
+	g_clear_object(&shell->pending_root);
+	if (data->menus != NULL && g_slist_last(data->menus)->data == menu)
+		gtk_window_republish_appmenu(shell->window);
+}
+
+static void sync_menu_servers(WindowData *data)
+{
+	gboolean connected = appmenu_bus_name() != NULL;
+	for (GSList *iter = data->menus; iter != NULL; iter = iter->next)
 	{
-		WindowData *data = gtk_window_peek_window_data(window);
-		if (data != NULL)
+		MenuShellData *shell = gtk_menu_shell_peek_menu_shell_data(iter->data);
+		if (!connected)
 		{
-			data->appmenu_retry_id = 0;
-			if (!gtk_widget_in_destruction(GTK_WIDGET(window)))
-				update_window_appmenu(window, data);
+			/* Servers belong to the old connection. Keep their live models. */
+			if (shell->server != NULL && shell->pending_root == NULL)
+				g_object_get(shell->server, DBUSMENU_SERVER_PROP_ROOT_NODE, &shell->pending_root, NULL);
+			g_clear_object(&shell->server);
 		}
-		g_object_unref(window);
-	}
-	return G_SOURCE_REMOVE;
-}
-
-typedef struct
-{
-	GWeakRef window;
-	GCancellable *cancellable;
-} AppmenuRequest;
-
-static void appmenu_bus_ready(GObject *source, GAsyncResult *result, gpointer user_data)
-{
-	AppmenuRequest *request = user_data;
-	GError *error = NULL;
-	GDBusConnection *connection = g_bus_get_finish(result, &error);
-	GtkWindow *window = g_weak_ref_get(&request->window);
-	WindowData *data = window != NULL ? gtk_window_peek_window_data(window) : NULL;
-	/* A menu replacement or unrealize may have superseded this request. */
-	if (data != NULL && data->appmenu_request == request->cancellable)
-	{
-		g_clear_object(&data->appmenu_request);
-		GdkWindow *gdk_window = gtk_widget_get_window(GTK_WIDGET(window));
-		GSList *last = g_slist_last(data->menus);
-		if (gdk_window != NULL && last != NULL &&
-		    !gtk_widget_in_destruction(GTK_WIDGET(window)))
+		else if (shell->server == NULL && shell->pending_root != NULL)
 		{
-			if (connection != NULL)
-			{
-				/* libdbusmenu does not retry a failed initial bus acquisition.
-				 * Construct its servers only while holding the shared session
-				 * connection, so their own async acquisitions can reuse it. */
-				for (GSList *iter = data->menus; iter != NULL; iter = iter->next)
-				{
-					MenuShellData *shell = gtk_menu_shell_get_menu_shell_data(iter->data);
-					if (shell->server == NULL && shell->pending_root != NULL)
-					{
-						gchar *object_path = g_strdup_printf("/MenuBar/%u/%p", data->window_id, iter->data);
-						shell->server = dbusmenu_server_new(object_path);
-						dbusmenu_server_set_root(shell->server, shell->pending_root);
-						g_clear_object(&shell->pending_root);
-						data->dbusmenu_servers = g_slist_append(data->dbusmenu_servers,
-						    g_object_ref(shell->server));
-						g_free(object_path);
-					}
-				}
-				GSList *exported = g_slist_last(data->dbusmenu_servers);
-				if (exported != NULL)
-				{
-					gchar *path = NULL;
-					g_object_get(exported->data, DBUSMENU_SERVER_PROP_DBUS_OBJECT, &path, NULL);
-					data->kde_appmenu = appmenu_set_address(gdk_window,
-					    g_dbus_connection_get_unique_name(connection), path);
-					if (GDK_IS_X11_WINDOW(gdk_window) || data->kde_appmenu != NULL)
-						data->published_server = exported->data;
-					g_free(path);
-				}
-				data->appmenu_retry_delay = 0;
-			}
-			else
-			{
-				guint delay = MAX(data->appmenu_retry_delay, 1);
-				data->appmenu_retry_delay = MIN(delay * 2, 30);
-				g_message("APPMENU-GTK-WAYLAND: session bus lookup failed for window %u: %s; retrying in %u seconds",
-				          data->window_id, error != NULL ? error->message : "unknown error", delay);
-				GWeakRef *window_ref = g_new0(GWeakRef, 1);
-				g_weak_ref_init(window_ref, window);
-				data->appmenu_retry_id = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT,
-				    delay, retry_window_appmenu, window_ref, free_appmenu_retry);
-			}
+			gchar *object_path = g_strdup_printf("/MenuBar/%u/%p", data->window_id, iter->data);
+			shell->server = dbusmenu_server_new(object_path);
+			g_signal_connect_object(shell->server, DBUSMENU_SERVER_SIGNAL_LAYOUT_UPDATED,
+			                        G_CALLBACK(server_registered), iter->data, 0);
+			g_free(object_path);
 		}
 	}
-	g_clear_object(&connection);
-	g_clear_error(&error);
-	g_clear_object(&window);
-	g_weak_ref_clear(&request->window);
-	g_object_unref(request->cancellable);
-	g_free(request);
 }
 
-/* Publish asynchronously; neither initial setup nor retries block the GTK loop. */
 static void update_window_appmenu(GtkWindow *window, WindowData *data)
 {
-	if (data->appmenu_retry_id != 0)
-	{
-		g_source_remove(data->appmenu_retry_id);
-		data->appmenu_retry_id = 0;
-	}
-	if (data->appmenu_request != NULL)
-		g_cancellable_cancel(data->appmenu_request);
-	g_clear_object(&data->appmenu_request);
 	data->published_server = NULL;
 	if (data->kde_appmenu != NULL)
 	{
@@ -328,23 +273,24 @@ static void update_window_appmenu(GtkWindow *window, WindowData *data)
 	appmenu_set_address(gdk_window, NULL, NULL);
 	if (GDK_IS_X11_WINDOW(gdk_window))
 		gtk_x11_window_use_dbusmenu(window);
-	if (data->menus == NULL)
-		return;
-
-	AppmenuRequest *request = g_new0(AppmenuRequest, 1);
-	g_weak_ref_init(&request->window, window);
-	data->appmenu_request = g_cancellable_new();
-	request->cancellable = g_object_ref(data->appmenu_request);
-	g_bus_get(G_BUS_TYPE_SESSION, data->appmenu_request, appmenu_bus_ready, request);
+	sync_menu_servers(data);
+	gtk_window_republish_appmenu(window);
 }
 
-G_GNUC_INTERNAL void gtk_window_republish_appmenu(GtkWindow *window)
+/* Only revisit live menus when the shared session connection changes. */
+G_GNUC_INTERNAL void appmenu_bus_changed(void)
 {
-	GdkWindow *gdk_window = gtk_widget_get_window(GTK_WIDGET(window));
-	WindowData *data = gtk_window_peek_window_data(window);
-	/* GTK keeps the GtkWindow on hide, but replaces its Wayland surface on map. */
-	if (gdk_window != NULL && GDK_IS_WAYLAND_WINDOW(gdk_window) && data != NULL && data->menus != NULL)
+	GList *windows = gtk_window_list_toplevels();
+	for (GList *iter = windows; iter != NULL; iter = iter->next)
+	{
+		GtkWindow *window = iter->data;
+		WindowData *data = gtk_window_peek_window_data(window);
+		if (data == NULL || data->menus == NULL || gtk_widget_in_destruction(GTK_WIDGET(window)))
+			continue;
+
 		update_window_appmenu(window, data);
+	}
+	g_list_free(windows);
 }
 
 G_GNUC_INTERNAL void gtk_window_disconnect_menu_shell(GtkWindow *window, GtkMenuShell *menu_shell)
@@ -353,52 +299,32 @@ G_GNUC_INTERNAL void gtk_window_disconnect_menu_shell(GtkWindow *window, GtkMenu
 	WindowData *window_data;
 	MenuShellData *menu_shell_data;
 
-	if (window == NULL || !GTK_IS_WINDOW(window))
+	if (!GTK_IS_WINDOW(window))
 		return;
 
-	if (menu_shell == NULL || !GTK_IS_MENU_SHELL(menu_shell))
+	if (!GTK_IS_MENU_SHELL(menu_shell))
 		return;
 
-	menu_shell_data = gtk_menu_shell_get_menu_shell_data(menu_shell);
-
-	if (menu_shell_data == NULL)
+	menu_shell_data = gtk_menu_shell_peek_menu_shell_data(menu_shell);
+	if (menu_shell_data == NULL || menu_shell_data->window != window)
 		return;
 
-	g_warn_if_fail(window == menu_shell_data->window);
+	menu_shell_data->window = NULL;
+	window_data = gtk_window_peek_window_data(window);
+	GSList *link = window_data ? g_slist_find(window_data->menus, menu_shell) : NULL;
+	gboolean owns_menu = link != NULL;
+	if (owns_menu)
+		window_data->menus = g_slist_delete_link(window_data->menus, link);
 
-	window_data = gtk_window_peek_window_data(menu_shell_data->window);
+	if (window_data != NULL && window_data->published_server == menu_shell_data->server)
+		window_data->published_server = NULL;
+	g_clear_object(&menu_shell_data->server);
+	g_clear_object(&menu_shell_data->pending_root);
 
 	if (window_data != NULL)
-	{
-		GSList *iter;
-
-		for (iter = window_data->menus; iter != NULL; iter = g_slist_next(iter))
-			if (iter->data == menu_shell)
-				break;
-
-		if (iter != NULL)
-		{
-			g_object_unref(iter->data);
-
-			window_data->menus = g_slist_delete_link(window_data->menus, iter);
-		}
-
-		if (menu_shell_data->server != NULL)
-		{
-		    DbusmenuServer *srv = menu_shell_data->server;
-		    GSList *link = g_slist_find(window_data->dbusmenu_servers, srv);
-		    if (link) {
-			window_data->dbusmenu_servers = g_slist_delete_link(window_data->dbusmenu_servers, link);
-			g_object_unref(srv); // unref for list
-		    }
-		    g_object_unref(srv); // unref for MenuShellData
-		    menu_shell_data->server = NULL;
-		}
-
-		g_clear_object(&menu_shell_data->pending_root);
 		update_window_appmenu(window, window_data);
-		menu_shell_data->window = NULL;
-	}
+	if (owns_menu)
+		g_object_unref(menu_shell);
 }
 
 static gboolean forward_menu_mnemonic(GtkWidget *widget, gboolean group_cycling, gpointer user_data)
@@ -419,15 +345,7 @@ static gboolean forward_menu_mnemonic(GtkWidget *widget, gboolean group_cycling,
 	if (shell_data == NULL || shell_data->window == NULL || shell_data->server == NULL)
 		return FALSE;
 	WindowData *window_data = gtk_window_peek_window_data(shell_data->window);
-	if (window_data == NULL)
-		return FALSE;
-	/* The window advertises only its newest server to the global menu viewer. */
-	GSList *published = g_slist_last(window_data->dbusmenu_servers);
-	if (published == NULL || published->data != shell_data->server ||
-	    window_data->published_server != shell_data->server)
-		return FALSE;
-	GdkDisplay *display = gtk_widget_get_display(widget);
-	if (GDK_IS_WAYLAND_DISPLAY(display) && window_data->kde_appmenu == NULL)
+	if (window_data == NULL || window_data->published_server != shell_data->server)
 		return FALSE;
 
 	/* Look up the current export instead of retaining an item across menu rebuilds. */
@@ -454,12 +372,24 @@ static void connect_menu_mnemonic(GtkWidget *widget, gpointer user_data)
 		g_signal_connect(widget, "mnemonic-activate", G_CALLBACK(forward_menu_mnemonic), NULL);
 }
 
+static void schedule_fix(GtkWidget *widget);
+
+static void on_submenu_changed(GtkWidget *widget, GParamSpec *pspec, gpointer user_data)
+{
+	(void)pspec;
+	(void)user_data;
+	if (gtk_menu_item_get_submenu(GTK_MENU_ITEM(widget)) != NULL)
+		schedule_fix(widget);
+}
+
 static void on_menu_item_inserted(GtkMenuShell *shell, GtkWidget *child, gint position, gpointer user_data)
 {
-	(void)shell;
 	(void)position;
 	(void)user_data;
-	connect_menu_mnemonic(child, NULL);
+	if (GTK_IS_MENU_BAR(shell))
+		connect_menu_mnemonic(child, NULL);
+	/* Allow libdbusmenu to cache the new item before inspecting its icon. */
+	schedule_fix(child);
 }
 
 static void fix_dbusmenu(GtkWidget *widget, gpointer user_data);
@@ -478,8 +408,15 @@ static void fix_dbusmenu(GtkWidget *widget, gpointer user_data)
 	if (widget == NULL || gtk_widget_in_destruction(widget))
 		return;
 
+	if (GTK_IS_MENU_SHELL(widget) &&
+	    !g_signal_handler_find(widget, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, on_menu_item_inserted, NULL))
+		g_signal_connect_after(widget, "insert", G_CALLBACK(on_menu_item_inserted), NULL);
+
 	if (GTK_IS_MENU_ITEM(widget))
 	{
+		if (!g_signal_handler_find(widget, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, on_submenu_changed, NULL))
+			g_signal_connect(widget, "notify::submenu", G_CALLBACK(on_submenu_changed), NULL);
+
 		DbusmenuMenuitem *item = g_object_get_data(G_OBJECT(widget), "dbusmenu-gtk-item");
 
 		/* Parsed items may also be available through libdbusmenu's cache. */
@@ -512,10 +449,27 @@ static void fix_dbusmenu(GtkWidget *widget, gpointer user_data)
 	}
 }
 
+/* libdbusmenu updates replacements but leaves the last shortcut on removal. */
+static void on_accel_closures_changed(GtkWidget *widget, DbusmenuMenuitem *item)
+{
+	GList *closures = gtk_widget_list_accel_closures(widget);
+	if (closures == NULL)
+	{
+		dbusmenu_menuitem_property_remove(item, DBUSMENU_MENUITEM_PROP_SHORTCUT);
+		fix_dbusmenu_accelerator(GTK_MENU_ITEM(widget), item);
+	}
+	g_list_free(closures);
+}
+
 static void fix_dbusmenu_accelerator(GtkMenuItem *menu_item, DbusmenuMenuitem *item)
 {
 	guint accel_key = 0;
 	GdkModifierType accel_mods = 0;
+
+	if (!g_signal_handler_find(menu_item, G_SIGNAL_MATCH_FUNC | G_SIGNAL_MATCH_DATA,
+	                           0, 0, NULL, on_accel_closures_changed, item))
+		g_signal_connect_object(menu_item, "accel-closures-changed",
+		                        G_CALLBACK(on_accel_closures_changed), item, 0);
 
 	GtkAccelLabel* accel_label = gtk_menu_item_get_nth_accel_label(menu_item, 0);
 	if (GTK_IS_ACCEL_LABEL(accel_label))
@@ -570,177 +524,108 @@ static void fix_dbusmenu_checkbox(GtkMenuItem *menu_item, DbusmenuMenuitem *item
 	}
 }
 
-static GdkPixbuf *resolve_pixbuf_for_icon(GtkWidget *widget, GIcon *icon, gboolean *new_pixbuf)
+/* Return an owned reference for both embedded and theme-loaded pixbufs. */
+static GdkPixbuf *resolve_pixbuf_for_icon(GtkWidget *widget, GIcon *icon)
 {
-	GdkPixbuf *pixbuf = NULL;
-	*new_pixbuf = FALSE;
+	if (GDK_IS_PIXBUF(icon))
+		return g_object_ref(GDK_PIXBUF(icon));
 
-	if (GDK_IS_PIXBUF(icon)) {
-		pixbuf = GDK_PIXBUF(icon);
-	} else {
-		GError *error = NULL;
-		gint width = 16, height = 16;
-		gtk_icon_size_lookup(GTK_ICON_SIZE_MENU, &width, &height);
-		GdkScreen *screen = gtk_widget_get_screen(widget);
-		GtkIconTheme *icon_theme = screen ? gtk_icon_theme_get_for_screen(screen) : gtk_icon_theme_get_default();
-		G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-		GtkIconInfo *icon_info = gtk_icon_theme_lookup_by_gicon(icon_theme, icon, width, GTK_ICON_LOOKUP_FORCE_SIZE);
-		if (icon_info) {
-			pixbuf = gtk_icon_info_load_icon(icon_info, &error);
-			g_object_unref(icon_info);
-		}
-		G_GNUC_END_IGNORE_DEPRECATIONS
+	gint width = 16;
+	gtk_icon_size_lookup(GTK_ICON_SIZE_MENU, &width, NULL);
+	GdkScreen *screen = gtk_widget_get_screen(widget);
+	GtkIconTheme *theme = screen ? gtk_icon_theme_get_for_screen(screen) : gtk_icon_theme_get_default();
+	g_autoptr(GtkIconInfo) info = gtk_icon_theme_lookup_by_gicon(theme, icon, width, GTK_ICON_LOOKUP_FORCE_SIZE);
+	if (info == NULL)
+		return NULL;
 
-		if (error) {
-			g_debug("APPMENU-GTK-WAYLAND: failed to load icon: %s", error->message);
-			g_error_free(error);
-		}
-		*new_pixbuf = (pixbuf != NULL);
-	}
-
+	g_autoptr(GError) error = NULL;
+	GdkPixbuf *pixbuf = gtk_icon_info_load_icon(info, &error);
+	if (error != NULL)
+		g_debug("APPMENU-GTK-WAYLAND: failed to load icon: %s", error->message);
 	return pixbuf;
 }
 
 static void fix_dbusmenu_icon(GtkMenuItem *menu_item, DbusmenuMenuitem *item)
 {
-	const gchar *existing_name = dbusmenu_menuitem_property_get(item, "icon-name");
-	GVariant *existing_data = dbusmenu_menuitem_property_get_variant(item, "icon-data");
+	const gchar *name = dbusmenu_menuitem_property_get(item, "icon-name");
+	if ((name != NULL && *name != '\0') || dbusmenu_menuitem_property_get_variant(item, "icon-data") != NULL)
+		return;
 
-	/* Only set the icon if it's not already set or is empty */
-	if ((existing_name == NULL || existing_name[0] == '\0') &&
-		existing_data == NULL)
+	g_autoptr(GIcon) icon = gtk_menu_item_get_icon(menu_item);
+	if (icon == NULL)
+		return;
+
+	if (G_IS_THEMED_ICON(icon))
 	{
-		GtkWidget* widget = GTK_WIDGET(menu_item);
-		/* gtk_menu_item_get_icon returns a new reference (strongly reffed)
-			* to ensure the icon remains valid during processing.
-			*/
-		GIcon *icon = gtk_menu_item_get_icon(menu_item);
-		if (icon != NULL)
+		const gchar *const *names = g_themed_icon_get_names(G_THEMED_ICON(icon));
+		if (names == NULL || names[0] == NULL)
+			return;
+		dbusmenu_menuitem_property_set(item, "icon-name", names[0]);
+	}
+	else
+	{
+		g_autoptr(GdkPixbuf) pixbuf = resolve_pixbuf_for_icon(GTK_WIDGET(menu_item), icon);
+		if (pixbuf == NULL)
+			return;
+		if (!dbusmenu_menuitem_property_set_image(item, "icon-data", pixbuf))
 		{
-			if (G_IS_THEMED_ICON(icon))
-			{
-				const gchar *const *names =
-					g_themed_icon_get_names(G_THEMED_ICON(icon));
-				if (names != NULL && names[0] != NULL)
-				{
-					g_debug("APPMENU-GTK-WAYLAND: fixing icon-name: %s for %p",
-							names[0], widget);
-					dbusmenu_menuitem_property_set(item,
-													"icon-name",
-													names[0]);
-					dbusmenu_menuitem_property_set_bool(item, "icon-visible", TRUE);
-				}
-			}
-			else
-			{
-				GdkPixbuf *pixbuf = NULL;
-				gboolean new_pixbuf = FALSE;
-
-				pixbuf = resolve_pixbuf_for_icon(widget, icon, &new_pixbuf);
-
-				if (pixbuf)
-				{
-					g_debug("APPMENU-GTK-WAYLAND: fixing icon-data for %p (new_pixbuf: %d)", widget, new_pixbuf);
-					if (dbusmenu_menuitem_property_set_image(item, "icon-data", pixbuf))
-						dbusmenu_menuitem_property_set_bool(item, "icon-visible", TRUE);
-					else
-						g_debug("APPMENU-GTK-WAYLAND: failed to serialize icon-data for %p",
-								widget);
-					if (new_pixbuf) {
-						g_object_unref(pixbuf);
-					}
-				}
-			}
-			g_object_unref(icon);
+			g_debug("APPMENU-GTK-WAYLAND: failed to serialize icon-data for %p", menu_item);
+			return;
 		}
 	}
+	dbusmenu_menuitem_property_set_bool(item, "icon-visible", TRUE);
 }
-
-typedef struct
-{
-	GtkWidget *widget;
-} FixIconsData;
 
 static gboolean fix_idle(gpointer data)
 {
-	FixIconsData *fid = data;
-	if (fid->widget != NULL)
+	GtkWidget *widget = g_weak_ref_get(data);
+	if (widget != NULL)
 	{
-		GtkWidget *widget = fid->widget;
-		g_object_remove_weak_pointer(G_OBJECT(widget), (gpointer *)&fid->widget);
 		fix_dbusmenu(widget, NULL);
+		g_object_unref(widget);
 	}
-	g_free(fid);
 	return G_SOURCE_REMOVE;
 }
 
 static void schedule_fix(GtkWidget *widget)
 {
-	FixIconsData *fid = g_new0(FixIconsData, 1);
-	fid->widget       = widget;
-	g_object_add_weak_pointer(G_OBJECT(widget), (gpointer *)&fid->widget);
-	g_idle_add(fix_idle, fid);
+	GWeakRef *ref = g_new0(GWeakRef, 1);
+	g_weak_ref_init(ref, widget);
+	g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, fix_idle, ref, free_weak_ref);
 }
 
 G_GNUC_INTERNAL void gtk_window_connect_menu_shell(GtkWindow *window, GtkMenuShell *menu_shell)
 {
-	g_debug("============== gtk_window_connect_menu_shell");
-	MenuShellData *menu_shell_data;
-
-	if (window == NULL || !GTK_IS_WINDOW(window))
+	if (!GTK_IS_WINDOW(window))
 		return;
 
-	if (menu_shell == NULL || !GTK_IS_MENU_SHELL(menu_shell))
+	MenuShellData *shell = gtk_menu_shell_get_menu_shell_data(menu_shell);
+	if (shell == NULL || shell->window == window)
 		return;
 
-	menu_shell_data = gtk_menu_shell_get_menu_shell_data(menu_shell);
+	if (shell->window != NULL)
+		gtk_window_disconnect_menu_shell(shell->window, menu_shell);
 
-	if (menu_shell_data == NULL)
+	WindowData *data = gtk_window_get_window_data(window);
+	if (data == NULL)
 		return;
 
-	if (window != menu_shell_data->window)
+	DbusmenuMenuitem *item = dbusmenu_gtk_parse_menu_structure(GTK_WIDGET(menu_shell));
+	if (item == NULL)
 	{
-		WindowData *window_data;
-
-		if (menu_shell_data->window != NULL)
-			gtk_window_disconnect_menu_shell(menu_shell_data->window, menu_shell);
-
-		window_data = gtk_window_get_window_data(window);
-
-		if (window_data != NULL)
-		{
-			GSList *iter;
-
-			for (iter = window_data->menus; iter != NULL; iter = g_slist_next(iter))
-				if (iter->data == menu_shell)
-					break;
-
-			if (iter == NULL)
-			{
-				g_debug("gtk_window_connect_menu_shell: connecting new menu shell");
-				DbusmenuMenuitem *item = dbusmenu_gtk_parse_menu_structure(GTK_WIDGET(menu_shell));
-				if (item == NULL)
-				{
-					g_debug("gtk_window_connect_menu_shell: failed to parse menu structure");
-					return;
-				}
-				window_data->menus = g_slist_append(window_data->menus, g_object_ref(menu_shell));
-				fix_dbusmenu(GTK_WIDGET(menu_shell), NULL);
-				schedule_fix(GTK_WIDGET(menu_shell));
-				if (GTK_IS_MENU_BAR(menu_shell))
-				{
-					gtk_container_foreach(GTK_CONTAINER(menu_shell), connect_menu_mnemonic, NULL);
-					if (g_signal_handler_find(menu_shell, G_SIGNAL_MATCH_FUNC, 0, 0, NULL,
-					                          on_menu_item_inserted, NULL) == 0)
-						g_signal_connect_after(menu_shell, "insert", G_CALLBACK(on_menu_item_inserted), NULL);
-				}
-
-				/* Keep the parsed model until the session bus is available. */
-				menu_shell_data->pending_root = item;
-				update_window_appmenu(window, window_data);
-			}
-		}
-
-		menu_shell_data->window = window;
+		g_debug("gtk_window_connect_menu_shell: failed to parse menu structure");
+		return;
 	}
+
+	/* Record ownership before menu fixups can trigger callbacks. */
+	shell->window = window;
+	shell->pending_root = item;
+	data->menus = g_slist_append(data->menus, g_object_ref(menu_shell));
+
+	fix_dbusmenu(GTK_WIDGET(menu_shell), NULL);
+	schedule_fix(GTK_WIDGET(menu_shell));
+	if (GTK_IS_MENU_BAR(menu_shell))
+		gtk_container_foreach(GTK_CONTAINER(menu_shell), connect_menu_mnemonic, NULL);
+
+	update_window_appmenu(window, data);
 }
